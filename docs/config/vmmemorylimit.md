@@ -6,13 +6,13 @@ outline: deep
 # vmMemoryLimit
 
 - **Type:** `string | number`
-- **Default:** `1 / maxWorkers`
-
-This option affects only `vmForks` and `vmThreads` pools.
+- **Default:** `1 / maxWorkers` (for `vmForks` and `vmThreads`; disabled for `forks` and `threads`)
 
 Specifies the memory limit for workers before they are recycled.
 
-By default, the total system memory is split evenly between workers. By increasing [`maxWorkers`](/config/maxworkers), workers have less memory available, so they're recycled more often.
+In `vmForks` and `vmThreads` pools, the total system memory is split evenly between workers by default. By increasing [`maxWorkers`](/config/maxworkers), workers have less memory available, so they're recycled more often.
+
+In `forks` and `threads` pools with [`isolate: false`](/config/isolate), workers are not recycled by default, but setting `vmMemoryLimit` explicitly recycles a worker once its heap usage exceeds the limit.
 
 This value heavily depends on your environment, so it's better to specify it manually instead of relying on the default.
 

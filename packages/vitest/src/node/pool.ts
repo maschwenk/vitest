@@ -74,7 +74,7 @@ export function createPool(ctx: Vitest): ProcessPool {
     let workerId = 1
 
     const { environments, tags } = await getSpecificationsOptions(specs)
-    const groups = groupSpecs(specs, environments)
+    const groups = groupSpecs(specs, environments, ctx.config)
 
     const projectEnvs = new WeakMap<TestProject, Partial<NodeJS.ProcessEnv>>()
     const projectExecArgvs = new WeakMap<TestProject, string[]>()
@@ -183,7 +183,7 @@ export function createPool(ctx: Vitest): ProcessPool {
           execArgv,
           worker: pool,
           isolate: project.config.isolate,
-          memoryLimit: getMemoryLimit(ctx.config, pool) ?? null,
+          memoryLimit: getMemoryLimit(ctx.config, pool, project.config.isolate) ?? null,
         })
       }
     }
@@ -311,13 +311,20 @@ function resolveConditions(project: TestProject) {
     .flatMap((c) => ['--conditions', c])
 }
 
-function getMemoryLimit(config: ResolvedConfig, pool: string) {
-  if (pool !== 'vmForks' && pool !== 'vmThreads') {
+function getMemoryLimit(config: ResolvedConfig, pool: string, isolate: boolean) {
+  let limit: string | number | undefined
+  if (pool === 'vmForks' || pool === 'vmThreads') {
+    limit = getWorkerMemoryLimit(config)
+  } else if ((pool === 'forks' || pool === 'threads') && !isolate) {
+    // a non-isolated worker lives for the whole run, so it's recycled only when the limit is set explicitly
+    limit = config.vmMemoryLimit
+  }
+
+  if (!limit) {
     return null
   }
 
   const memory = process.constrainedMemory?.() || nodeos.totalmem()
-  const limit = getWorkerMemoryLimit(config)
 
   if (typeof memory === 'number') {
     return stringToBytes(limit, config.watch ? memory / 2 : memory)
@@ -348,6 +355,7 @@ function countForksFiles(specs: TestSpecification[]) {
 function groupSpecs(
   specs: TestSpecification[],
   environments: WeakMap<TestSpecification, ContextTestEnvironment>,
+  config: ResolvedConfig,
 ) {
   // Test files are passed to test runner one at a time, except for Typechecker or when "--maxWorker=1 --no-isolate"
   type SpecsForRunner = TestSpecification[]
@@ -436,11 +444,13 @@ function groupSpecs(
     // resolution rather than the user, because their isolation is a fresh VM
     // context per run request — batching files into a single run request
     // would share one context across all of them.
+    // Pools with a memory limit are also excluded so the limit is checked between files.
     if (
       isolate === false &&
       maxWorkers === 1 &&
       spec.pool !== 'vmThreads' &&
-      spec.pool !== 'vmForks'
+      spec.pool !== 'vmForks' &&
+      !getMemoryLimit(config, spec.pool, isolate)
     ) {
       const previous = groups[order].specs[0]?.[0]
 

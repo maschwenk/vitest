@@ -3,7 +3,7 @@ import type { PoolOptions, TestUserConfig } from 'vitest/node'
 import { normalize } from 'pathe'
 import { assert, describe, expect, test, vi } from 'vitest'
 import { ForksPoolWorker } from 'vitest/node'
-import { runVitest, StableTestFileOrderSorter } from '../../test-utils'
+import { runInlineTests, runVitest, StableTestFileOrderSorter } from '../../test-utils'
 
 describe.each(['forks', 'threads', 'vmThreads', 'vmForks'])('%s', async (pool) => {
   test('resolves top-level pool', async () => {
@@ -248,6 +248,51 @@ test('worker that fails to start is not re-used', async () => {
     ]
   `)
 })
+
+test.for(['forks', 'threads'] as const)(
+  '%s with isolate: false recycles workers when vmMemoryLimit is exceeded',
+  async (pool) => {
+    const workerIdExpr =
+      pool === 'forks'
+        ? 'String(process.pid)'
+        : 'String((await import("node:worker_threads")).threadId)'
+    const testFile = `
+      import { test } from 'vitest'
+
+      test('report worker id', async () => {
+        console.log('WORKER_ID:' + ${workerIdExpr})
+      })
+    `
+    const files = {
+      'a.test.js': testFile,
+      'b.test.js': testFile,
+      'c.test.js': testFile,
+    }
+
+    async function collectWorkerIds(vmMemoryLimit?: string) {
+      const ids = new Set<string>()
+      const { stderr, exitCode } = await runInlineTests(files, {
+        pool,
+        isolate: false,
+        maxWorkers: 1,
+        vmMemoryLimit,
+        onConsoleLog(log) {
+          const match = log.match(/^WORKER_ID:(\d+)/)
+          if (match) {
+            ids.add(match[1])
+          }
+        },
+      })
+      expect(stderr).toBe('')
+      expect(exitCode).toBe(0)
+      return ids
+    }
+
+    expect((await collectWorkerIds()).size).toBe(1)
+    expect((await collectWorkerIds('10GB')).size).toBe(1)
+    expect((await collectWorkerIds('1KB')).size).toBe(3)
+  },
+)
 
 async function getConfig<T = SerializedConfig>(
   options: Partial<TestUserConfig>,
