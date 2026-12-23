@@ -37,6 +37,8 @@ export class Pool {
   private activeTasks: ActiveTask[] = []
   private sharedRunners: PoolRunner[] = []
   private exitPromises: Promise<void>[] = []
+  private stoppingWorkers = new Set<PoolRunner>()
+  private timedOutStoppingWorkers = new Set<PoolRunner>()
   private _isCancelling: boolean = false
 
   constructor(
@@ -70,8 +72,38 @@ export class Pool {
     await testFinish.promise
   }
 
+  private maxLiveWorkers(): number {
+    return this.maxWorkers + Math.max(1, Math.ceil(this.maxWorkers / 2))
+  }
+
+  private canSchedule(): boolean {
+    if (
+      this._isCancelling ||
+      this.queue.length === 0 ||
+      this.activeTasks.length >= this.maxWorkers
+    ) {
+      return false
+    }
+    if (this.activeTasks.length + this.stoppingWorkers.size < this.maxLiveWorkers()) {
+      return true
+    }
+    // If every stopping worker has already exceeded teardownTimeout and no test
+    // is running, allow one worker at a time so hung stops cannot stall the run.
+    return (
+      this.activeTasks.length === 0 &&
+      this.timedOutStoppingWorkers.size > 0 &&
+      this.stoppingWorkers.size === this.timedOutStoppingWorkers.size
+    )
+  }
+
+  private scheduleAvailable(): void {
+    while (this.canSchedule()) {
+      void this.schedule()
+    }
+  }
+
   private async schedule(): Promise<void> {
-    if (this.queue.length === 0 || this.activeTasks.length >= this.maxWorkers) {
+    if (!this.canSchedule()) {
       return
     }
 
@@ -176,21 +208,34 @@ export class Pool {
         return this.schedule()
       }
 
-      // Runner terminations are started but not awaited until the end of full run.
-      // Runner termination can also already start from task cancellation.
+      workerIds.set(poolId, true)
+
+      // Runner terminations run in the background so teardown overlaps with
+      // starting the next worker, while `stoppingWorkers` bounds how many can
+      // stay alive at once (e.g. while flushing a compile cache).
       if (!runner.isTerminated) {
-        const id = setTimeout(
-          () =>
-            this.logger.error(
-              `[vitest-pool]: Timeout terminating ${task.worker} worker for test files ${formatFiles(task)}.`,
-            ),
-          this.options.teardownTimeout,
-        )
+        const id = setTimeout(() => {
+          this.logger.error(
+            `[vitest-pool]: Timeout terminating ${task.worker} worker for test files ${formatFiles(task)}.`,
+          )
+          if (this.stoppingWorkers.has(runner)) {
+            this.timedOutStoppingWorkers.add(runner)
+            this.scheduleAvailable()
+          }
+        }, this.options.teardownTimeout)
+
+        this.stoppingWorkers.add(runner)
 
         this.exitPromises.push(
           runner
             .stop({ force: resolver.isRejected })
-            .finally(() => clearTimeout(id))
+            .finally(() => {
+              clearTimeout(id)
+              this.timedOutStoppingWorkers.delete(runner)
+              if (this.stoppingWorkers.delete(runner)) {
+                this.scheduleAvailable()
+              }
+            })
             .catch((error) =>
               this.logger.error(
                 `[vitest-pool]: Failed to terminate ${task.worker} worker for test files ${formatFiles(task)}.`,
@@ -199,8 +244,6 @@ export class Pool {
             ),
         )
       }
-
-      workerIds.set(poolId, true)
     }
 
     // This is mostly to avoid zombie workers when/if Vitest internals run into errors
@@ -234,6 +277,8 @@ export class Pool {
 
     await Promise.all(this.exitPromises)
     this.exitPromises = []
+    this.stoppingWorkers.clear()
+    this.timedOutStoppingWorkers.clear()
 
     this.workerIds.forEach((_, id) => this.freeWorkerId(id))
 

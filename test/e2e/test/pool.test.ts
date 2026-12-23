@@ -3,7 +3,7 @@ import type { PoolOptions, TestUserConfig } from 'vitest/node'
 import { normalize } from 'pathe'
 import { assert, describe, expect, test, vi } from 'vitest'
 import { ForksPoolWorker } from 'vitest/node'
-import { runVitest, StableTestFileOrderSorter } from '../../test-utils'
+import { runInlineTests, runVitest, StableTestFileOrderSorter } from '../../test-utils'
 
 describe.each(['forks', 'threads', 'vmThreads', 'vmForks'])('%s', async (pool) => {
   test('resolves top-level pool', async () => {
@@ -247,6 +247,198 @@ test('worker that fails to start is not re-used', async () => {
       "Caused by: Error: Intentional failure on first worker start",
     ]
   `)
+})
+
+test('limits concurrent stopping workers when stop is slow', async () => {
+  let active = 0
+  let stopping = 0
+  let maxLive = 0
+  let maxStopping = 0
+  const pendingStops: Array<() => void> = []
+  let releaseTimer: ReturnType<typeof setTimeout> | undefined
+
+  const scheduleRelease = () => {
+    if (releaseTimer) {
+      return
+    }
+    releaseTimer = setTimeout(() => {
+      releaseTimer = undefined
+      pendingStops.shift()?.()
+      if (active === 0 && pendingStops.length > 0) {
+        scheduleRelease()
+      }
+    }, 80)
+  }
+
+  class SlowStopWorkers extends ForksPoolWorker {
+    override name = 'slow-stop-forks'
+
+    override async start() {
+      active++
+      maxLive = Math.max(maxLive, active + stopping)
+      await super.start()
+    }
+
+    override async stop() {
+      active--
+      stopping++
+      maxStopping = Math.max(maxStopping, stopping)
+      maxLive = Math.max(maxLive, active + stopping)
+
+      await new Promise<void>((resolve) => {
+        pendingStops.push(resolve)
+        if (active === 0) {
+          scheduleRelease()
+        }
+      })
+
+      stopping--
+      await super.stop()
+    }
+  }
+
+  const files = Object.fromEntries(
+    Array.from({ length: 6 }, (_, i) => [
+      `slow-${i}.test.js`,
+      `import { expect, test } from 'vitest'\ntest('ok', () => { expect(${i}).toBe(${i}) })\n`,
+    ]),
+  )
+
+  try {
+    const { stderr, results } = await runInlineTests(files, {
+      maxWorkers: 2,
+      pool: {
+        name: 'slow-stop-forks',
+        createPoolWorker: (options) => new SlowStopWorkers(options),
+      },
+    })
+
+    expect(stderr).toBe('')
+    expect(results).toHaveLength(6)
+    // With maxWorkers: 2 and maxStopping: 1, at most 3 workers (running + stopping) exist at once.
+    expect(maxLive).toBeLessThanOrEqual(3)
+    expect(maxStopping).toBeLessThanOrEqual(3)
+  } finally {
+    if (releaseTimer) {
+      clearTimeout(releaseTimer)
+    }
+    while (pendingStops.length) {
+      pendingStops.shift()?.()
+    }
+  }
+})
+
+test('worker whose stop never settles does not stall remaining test files', async () => {
+  // Part 1: a single hung worker does not even wait for teardownTimeout.
+  {
+    let counter = 0
+    let releaseHung: (() => void) | undefined
+    const startedIds: number[] = []
+
+    class HungFirstStopWorkers extends ForksPoolWorker {
+      private id = counter++
+      override name = 'hung-first-stop'
+
+      override async start() {
+        startedIds.push(this.id)
+        if (this.id === 3) {
+          releaseHung?.()
+        }
+        await super.start()
+      }
+
+      override async stop() {
+        if (this.id === 0) {
+          await new Promise<void>((resolve) => {
+            releaseHung = resolve
+          })
+        }
+        await super.stop()
+      }
+    }
+
+    const files = Object.fromEntries(
+      Array.from({ length: 4 }, (_, i) => [
+        `hung1-${i}.test.js`,
+        `import { expect, test } from 'vitest'\ntest('ok', () => { expect(${i}).toBe(${i}) })\n`,
+      ]),
+    )
+
+    try {
+      const { stderr, results } = await runInlineTests(files, {
+        maxWorkers: 1,
+        teardownTimeout: 5000,
+        pool: {
+          name: 'hung-first-stop',
+          createPoolWorker: (options) => new HungFirstStopWorkers(options),
+        },
+      })
+
+      expect(stderr).toBe('')
+      expect(results).toHaveLength(4)
+      expect(startedIds).toEqual([0, 1, 2, 3])
+    } finally {
+      releaseHung?.()
+    }
+  }
+
+  // Part 2: even when more than maxStopping workers hang simultaneously,
+  // teardownTimeout releases the slot so remaining test files still run.
+  {
+    let counter = 0
+    const releaseHung: Array<() => void> = []
+    const startedIds: number[] = []
+
+    class HungTwoStopsWorkers extends ForksPoolWorker {
+      private id = counter++
+      override name = 'hung-two-stops'
+
+      override async start() {
+        startedIds.push(this.id)
+        if (this.id === 2) {
+          while (releaseHung.length) {
+            releaseHung.shift()?.()
+          }
+        }
+        await super.start()
+      }
+
+      override async stop() {
+        if (this.id < 2) {
+          await new Promise<void>((resolve) => {
+            releaseHung.push(resolve)
+          })
+        }
+        await super.stop()
+      }
+    }
+
+    const files = Object.fromEntries(
+      Array.from({ length: 3 }, (_, i) => [
+        `hung2-${i}.test.js`,
+        `import { expect, test } from 'vitest'\ntest('ok', () => { expect(${i}).toBe(${i}) })\n`,
+      ]),
+    )
+
+    try {
+      const { stderr, results } = await runInlineTests(files, {
+        maxWorkers: 1,
+        teardownTimeout: 100,
+        pool: {
+          name: 'hung-two-stops',
+          createPoolWorker: (options) => new HungTwoStopsWorkers(options),
+        },
+      })
+
+      expect(results).toHaveLength(3)
+      expect(startedIds).toEqual([0, 1, 2])
+      expect(stderr).toContain('[vitest-pool]: Timeout terminating hung-two-stops worker')
+    } finally {
+      while (releaseHung.length) {
+        releaseHung.shift()?.()
+      }
+    }
+  }
 })
 
 async function getConfig<T = SerializedConfig>(
