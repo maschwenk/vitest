@@ -3,6 +3,12 @@ import type { Traces } from '../../utils/traces'
 import { isMainThread, parentPort } from 'node:worker_threads'
 import { init } from './init'
 
+// the pool sets these only for Node to enable the compile cache on startup
+if (process.env.VITEST_INTERNAL_COMPILE_CACHE) {
+  delete process.env.NODE_COMPILE_CACHE
+  delete process.env.VITEST_INTERNAL_COMPILE_CACHE
+}
+
 if (isMainThread || !parentPort) {
   throw new Error('Expected worker to be run in node:worker_threads')
 }
@@ -21,5 +27,6 @@ export default function workerInit(options: {
     runTests: async (state, traces) => runTests('run', state, traces),
     collectTests: async (state, traces) => runTests('collect', state, traces),
     setup: options.setup,
+    persistsCompileCacheOnExit: true,
   })
 }
