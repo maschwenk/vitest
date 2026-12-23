@@ -104,6 +104,96 @@ const plugins = [
   }),
 ]
 
+const entryIds = (...names) => names.map((name) => resolve(dir, entries[name]))
+
+const workerEntryIds = {
+  threads: entryIds('workers/threads'),
+  forks: entryIds('workers/forks'),
+}
+const runVmEntryIds = entryIds('workers/runVmTests')
+const runtimeEntryIds = entryIds('runtime')
+const consumerGroups = [
+  ['cli', entryIds('cli', 'config')],
+  ['traces', entryIds('traces')],
+  ['eval', entryIds('module-evaluator')],
+  ['browser', entryIds('browser', 'index')],
+  ['node', entryIds('node')],
+]
+
+function createWorkerChunker() {
+  const reachable = new Map()
+  let byNormalizedId
+
+  function getByNormalizedId(getModuleIds) {
+    if (!byNormalizedId) {
+      byNormalizedId = new Map()
+      for (const id of getModuleIds()) {
+        byNormalizedId.set(normalize(id), id)
+      }
+    }
+    return byNormalizedId
+  }
+
+  function reach(targets, getModuleInfo, getModuleIds) {
+    const key = targets.join()
+    let seen = reachable.get(key)
+    if (!seen) {
+      seen = new Set()
+      const index = getByNormalizedId(getModuleIds)
+      const queue = targets.map((t) => index.get(t)).filter(Boolean)
+      while (queue.length) {
+        const id = queue.pop()
+        if (seen.has(id)) {
+          continue
+        }
+        seen.add(id)
+        queue.push(...(getModuleInfo(id)?.importedIds ?? []))
+      }
+      reachable.set(key, seen)
+    }
+    return seen
+  }
+
+  return {
+    reset() {
+      reachable.clear()
+      byNormalizedId = undefined
+    },
+    chunk(id, getModuleInfo, getModuleIds) {
+      // Only group modules statically loaded by both base pools so init-forks/init-threads
+      // stay separate and VM-only modules (like es-module-lexer) stay out of forks/threads.
+      if (
+        !reach(workerEntryIds.threads, getModuleInfo, getModuleIds).has(id) ||
+        !reach(workerEntryIds.forks, getModuleInfo, getModuleIds).has(id)
+      ) {
+        return
+      }
+      const tags = ['worker']
+      let inNode = false
+      for (const [name, groupIds] of consumerGroups) {
+        if (reach(groupIds, getModuleInfo, getModuleIds).has(id)) {
+          tags.push(name)
+          if (name === 'node') {
+            inNode = true
+          }
+        }
+      }
+      // Keep `vitest/runtime` out of `worker` and `worker-browser` so custom
+      // environments can import it before worker state exists (without running
+      // top-level `createExpect()`).
+      if (!inNode && reach(runtimeEntryIds, getModuleInfo, getModuleIds).has(id)) {
+        tags.push('runtime')
+      }
+      if (tags.length === 1 && reach(runVmEntryIds, getModuleInfo, getModuleIds).has(id)) {
+        tags.push('runvm')
+      }
+      return tags.join('-')
+    },
+  }
+}
+
+const workerChunker = createWorkerChunker()
+
 export default ({ watch }) =>
   defineConfig([
     {
@@ -113,7 +203,8 @@ export default ({ watch }) =>
         dir: 'dist',
         format: 'esm',
         chunkFileNames: 'chunks/[name].[hash].js',
-        manualChunks(id) {
+        hoistTransitiveImports: false,
+        manualChunks(id, { getModuleInfo, getModuleIds }) {
           // `tinyrainbow`'s default export is a single mutable color object whose
           // `isColorSupported` flag and formatters are toggled at runtime (e.g.
           // `disableDefaultColors()`). If it is inlined into several chunks each
@@ -123,6 +214,7 @@ export default ({ watch }) =>
           if (/[\\/]tinyrainbow[\\/]/.test(id)) {
             return 'tinyrainbow'
           }
+          return workerChunker.chunk(id, getModuleInfo, getModuleIds)
         },
       },
       external,
@@ -132,7 +224,17 @@ export default ({ watch }) =>
           return '{}'
         }
       },
-      plugins: [...dtsUtils.isolatedDecl(), ...plugins, !watch && licensePlugin()],
+      plugins: [
+        {
+          name: 'vitest-worker-chunks-reset',
+          buildStart() {
+            workerChunker.reset()
+          },
+        },
+        ...dtsUtils.isolatedDecl(),
+        ...plugins,
+        !watch && licensePlugin(),
+      ],
       onwarn,
     },
     {
