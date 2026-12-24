@@ -43,6 +43,8 @@ const importMetaEnvProxy = createImportMetaEnvProxy()
 
 interface Options extends VitestWorker {
   teardown?: () => void
+  /** `worker.terminate()` writes the compile cache itself, after JavaScript has stopped */
+  persistsCompileCacheOnExit?: boolean
 }
 
 const __vitest_worker_response__ = true
@@ -319,8 +321,12 @@ export function init(worker: Options): void {
         // flush, so without this the cache stays write-only for them. Runs
         // even when teardown throws (the compiled modules are still worth
         // persisting). A no-op when the cache is disabled or was fully loaded
-        // from disk.
+        // from disk. Threads leave it to `worker.terminate()`: during a slow
+        // flush here, a promise that a test left pending could still reject.
         const persistCompileCache = () => {
+          if (worker.persistsCompileCacheOnExit) {
+            return
+          }
           try {
             if (!message.skipCompileCache) {
               Module.flushCompileCache?.()

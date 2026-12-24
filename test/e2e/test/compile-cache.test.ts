@@ -123,20 +123,25 @@ async function rerunFirstProbe(result: Awaited<ReturnType<typeof runInlineTests>
 const cacheWithTenFiles = process.platform === 'linux' ? 'cache on' : 'cache off'
 
 test.for([
-  [10, `${cacheWithTenFiles}, variables 0`],
-  [9, 'cache off, variables 0'],
-] as const)('%i test files with maxWorkers 1 in watch mode: %s', async ([count, expected]) => {
-  const result = await runInlineTests(probeFiles(count), {
-    pool: 'forks',
-    maxWorkers: 1,
-    watch: true,
-  })
+  ['forks', 10, `${cacheWithTenFiles}, variables 0`],
+  ['forks', 9, 'cache off, variables 0'],
+  ['threads', 10, `${cacheWithTenFiles}, variables 0`],
+  ['threads', 9, 'cache off, variables 0'],
+] as const)(
+  '%s: %i test files with maxWorkers 1 in watch mode: %s',
+  async ([pool, count, expected]) => {
+    const result = await runInlineTests(probeFiles(count), {
+      pool,
+      maxWorkers: 1,
+      watch: true,
+    })
 
-  expect(result.stderr).toBe('')
-  expect(probeResults(result.results)).toEqual([expected])
-  // a rerun of one file uses the cache only if the previous run created it
-  expect(await rerunFirstProbe(result)).toEqual([expected])
-})
+    expect(result.stderr).toBe('')
+    expect(probeResults(result.results)).toEqual([expected])
+    // a rerun of one file uses the cache only if the previous run created it
+    expect(await rerunFirstProbe(result)).toEqual([expected])
+  },
+)
 
 test('type checking in the same project keeps the shared compile cache', async () => {
   vi.stubEnv('VITEST_DISABLE_EXPERIMENTAL_LOG', '1')
@@ -175,6 +180,7 @@ test('types', () => {
 
 test.for([
   ['isolate: false', { isolate: false }],
+  ['threads with isolate: false', { pool: 'threads', isolate: false }],
   ['NODE_DISABLE_COMPILE_CACHE', { env: { NODE_DISABLE_COMPILE_CACHE: '1' } }],
 ] as const)('%s keeps the shared compile cache off', async ([, config]) => {
   const { stderr, results } = await runInlineTests(probeFiles(10), {
@@ -240,11 +246,11 @@ test('loads its own module', async () => {
   ),
 }
 
-test.runIf(process.platform === 'linux')(
-  'workers that stop while another one writes the shared compile cache do not write it',
-  async () => {
+test.runIf(process.platform === 'linux').for(['forks', 'threads'] as const)(
+  '%s that stop while another one writes the shared compile cache do not write it',
+  async (pool) => {
     const { ctx, stderr, results } = await runInlineTests(ownModuleFiles, {
-      pool: 'forks',
+      pool,
       maxWorkers: 1,
       environment: './env.js',
       testTimeout: 0,
@@ -266,3 +272,47 @@ test.runIf(process.platform === 'linux')(
       .toEqual([first])
   },
 )
+
+test('threads keep the compile cache that the user configured', async () => {
+  rmSync(cacheDir, { recursive: true, force: true })
+  vi.stubEnv('NODE_COMPILE_CACHE', cacheDir)
+  onTestFinished(() => {
+    vi.unstubAllEnvs()
+  })
+  const { stderr, results } = await runInlineTests(probeFiles(10), {
+    pool: 'threads',
+    maxWorkers: 1,
+  })
+
+  expect(stderr).toBe('')
+  expect(probeResults(results)).toEqual(['cache on, variables 1'])
+  expect(cacheEntries().length).toBeGreaterThan(0)
+})
+
+test('a promise left pending in a threads test cannot fail the run', async () => {
+  const { stderr, errorTree } = await runInlineTests(
+    {
+      'pending.test.js': `
+import Module from 'node:module'
+import { test } from 'vitest'
+
+test('leaves a promise pending', () => {
+  void new Promise((_, reject) => {
+    // a cache write in the thread's own code would give the promise time to reject
+    Module.flushCompileCache = () => reject(new Error('late rejection'))
+  })
+})
+`,
+    },
+    { pool: 'threads' },
+  )
+
+  expect(stderr).toBe('')
+  expect(errorTree()).toMatchInlineSnapshot(`
+    {
+      "pending.test.js": {
+        "leaves a promise pending": "passed",
+      },
+    }
+  `)
+})

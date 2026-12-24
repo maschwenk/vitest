@@ -365,7 +365,7 @@ export class PoolRunner {
       await this._traces.$(
         `vitest.${this.worker.name}.stop`,
         { context: this._otel?.workerContext },
-        () => this.worker.stop(),
+        () => this.worker.stop(options),
       )
     } finally {
       this._state = RunnerState.STOPPED

@@ -34,7 +34,7 @@ export interface PoolWorker {
   deserialize: (data: unknown) => unknown
 
   start: () => Promise<void>
-  stop: () => Promise<void>
+  stop: (options?: { force?: boolean; skipCompileCache?: boolean }) => Promise<void>
 
   /**
    * This is called on workers that already satisfy certain constraints:
