@@ -1,6 +1,7 @@
 import type { Span } from '@opentelemetry/api'
 import type { ContextTestEnvironment } from '../../types/worker'
 import type { Logger } from '../logger'
+import type { TestProject } from '../project'
 import type { StateManager } from '../state'
 import type { PoolOptions, PoolTask, WorkerResponse } from './types'
 import { PoolRunner } from './poolRunner'
@@ -38,6 +39,8 @@ export class Pool {
   private sharedRunners: PoolRunner[] = []
   private exitPromises: Promise<void>[] = []
   private _isCancelling: boolean = false
+  private compileCacheWriters = new Map<TestProject, PoolRunner>()
+  private filledCompileCaches = new Set<TestProject>()
 
   constructor(
     private options: Options,
@@ -80,6 +83,7 @@ export class Pool {
     try {
       let isMemoryLimitReached = false
       const runner = this.getPoolRunner(task, method)
+      const startedWithFilledCache = this.filledCompileCaches.has(task.project)
 
       // `setMaxWorkers` can replace the map for the next group before this id is freed
       const workerIds = this.workerIds
@@ -179,18 +183,43 @@ export class Pool {
       // Runner terminations are started but not awaited until the end of full run.
       // Runner termination can also already start from task cancellation.
       if (!runner.isTerminated) {
-        const id = setTimeout(
-          () =>
-            this.logger.error(
-              `[vitest-pool]: Timeout terminating ${task.worker} worker for test files ${formatFiles(task)}.`,
-            ),
-          this.options.teardownTimeout,
-        )
+        // The first workers start with an empty compile cache and compile mostly the same
+        // modules, so only the first one to finish writes them. Later workers add what is
+        // missing. One worker per project writes at a time, and the others skip it instead
+        // of waiting, otherwise stopping workers pile up.
+        const skipCompileCache =
+          !!task.env.VITEST_INTERNAL_COMPILE_CACHE &&
+          (this.compileCacheWriters.has(task.project) ||
+            startedWithFilledCache !== this.filledCompileCaches.has(task.project))
+        const releaseCompileCache = () => {
+          // after `teardownTimeout` another worker may have taken over
+          if (this.compileCacheWriters.get(task.project) === runner) {
+            this.compileCacheWriters.delete(task.project)
+          }
+        }
+        if (!skipCompileCache) {
+          this.compileCacheWriters.set(task.project, runner)
+        }
+
+        const id = setTimeout(() => {
+          this.logger.error(
+            `[vitest-pool]: Timeout terminating ${task.worker} worker for test files ${formatFiles(task)}.`,
+          )
+          // the teardown may never end
+          releaseCompileCache()
+        }, this.options.teardownTimeout)
 
         this.exitPromises.push(
           runner
-            .stop({ force: resolver.isRejected })
-            .finally(() => clearTimeout(id))
+            .stop({ force: resolver.isRejected, skipCompileCache })
+            .finally(() => {
+              clearTimeout(id)
+              releaseCompileCache()
+              // a worker that is stopped by force doesn't write
+              if (!skipCompileCache && !resolver.isRejected) {
+                this.filledCompileCaches.add(task.project)
+              }
+            })
             .catch((error) =>
               this.logger.error(
                 `[vitest-pool]: Failed to terminate ${task.worker} worker for test files ${formatFiles(task)}.`,

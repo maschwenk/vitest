@@ -1,9 +1,9 @@
 import type { SerializedConfig } from 'vitest'
-import type { PoolOptions, TestUserConfig } from 'vitest/node'
+import type { PoolOptions, TestUserConfig, WorkerRequest } from 'vitest/node'
 import { normalize } from 'pathe'
 import { assert, describe, expect, test, vi } from 'vitest'
 import { ForksPoolWorker } from 'vitest/node'
-import { runVitest, StableTestFileOrderSorter } from '../../test-utils'
+import { runInlineTests, runVitest, StableTestFileOrderSorter } from '../../test-utils'
 
 describe.each(['forks', 'threads', 'vmThreads', 'vmForks'])('%s', async (pool) => {
   test('resolves top-level pool', async () => {
@@ -247,6 +247,64 @@ test('worker that fails to start is not re-used', async () => {
       "Caused by: Error: Intentional failure on first worker start",
     ]
   `)
+})
+
+test.for([
+  // the second worker stops while the first one writes, the third one started before the
+  // first one was done, and the fourth one can add what is missing
+  ['shared', { VITEST_INTERNAL_COMPILE_CACHE: '1' }, ['writes', 'skips', 'skips', 'writes']],
+  ['user', {}, ['writes', 'writes', 'writes', 'writes']],
+] as const)('workers that write the %s compile cache', async ([, env, expected]) => {
+  const stops: string[] = []
+  let started = 0
+  let finishFirst = () => {}
+  const firstCanFinish = new Promise<void>((resolve) => (finishFirst = resolve))
+  let firstStopped: Promise<void> | undefined
+
+  class CustomWorker extends ForksPoolWorker {
+    private index = started++
+    override name = 'custom-forks'
+
+    override send(message: WorkerRequest) {
+      if (message.type === 'stop') {
+        stops.push(message.skipCompileCache ? 'skips' : 'writes')
+      }
+      if (message.type === 'run' && this.index === 2) {
+        finishFirst()
+        void firstStopped!.then(() => setImmediate(() => super.send(message)))
+        return
+      }
+      super.send(message)
+    }
+
+    override async stop() {
+      if (this.index !== 0) {
+        return super.stop()
+      }
+      firstStopped = firstCanFinish.then(() => super.stop())
+      return firstStopped
+    }
+  }
+
+  const { stderr } = await runInlineTests(
+    Object.fromEntries(
+      Array.from({ length: 4 }, (_, i) => [
+        `${i}.test.js`,
+        `import { test } from 'vitest'; test('passes', () => {})`,
+      ]),
+    ),
+    {
+      env,
+      maxWorkers: 1,
+      pool: {
+        name: 'custom-forks',
+        createPoolWorker: (options) => new CustomWorker(options),
+      },
+    },
+  )
+
+  expect(stderr).toBe('')
+  expect(stops).toEqual(expected)
 })
 
 async function getConfig<T = SerializedConfig>(

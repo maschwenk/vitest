@@ -319,11 +319,18 @@ export function init(worker: Options): void {
         // flush, so without this the cache stays write-only for them. Runs
         // even when teardown throws (the compiled modules are still worth
         // persisting). A no-op when the cache is disabled or was fully loaded
-        // from disk, and cheap (~tens of ms) otherwise, so every worker can
-        // afford it.
+        // from disk.
         const persistCompileCache = () => {
           try {
-            Module.flushCompileCache?.()
+            if (!message.skipCompileCache) {
+              Module.flushCompileCache?.()
+            }
+            // Node also writes the cache when a process exits on its own, so the
+            // open channel keeps this one alive until it is killed. A process that
+            // handles the signal itself may need to exit on its own.
+            else if (!process.listenerCount('SIGTERM')) {
+              process.channel?.ref()
+            }
           } catch {}
         }
 
