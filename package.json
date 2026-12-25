@@ -1,0 +1,7 @@
+{
+  "name": "vitest-forks-compile-cache-pile-up",
+  "private": true,
+  "type": "module",
+  "scripts": { "repro": "node repro.mjs" },
+  "devDependencies": { "happy-dom": "20.0.0", "vitest": "5.2.0-beta.3" }
+}
