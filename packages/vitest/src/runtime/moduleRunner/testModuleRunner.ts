@@ -9,4 +9,8 @@ export interface TestModuleRunner {
   import: <T = any>(moduleId: string, options?: { invalidate?: boolean }) => Promise<T>
   close: () => Promise<void>
   isClosed: () => boolean
+  /**
+   * Urls and ids of the modules that are still loading, `ids` are the modules to check.
+   */
+  getPendingModules?: (ids: Iterable<string>) => string[]
 }

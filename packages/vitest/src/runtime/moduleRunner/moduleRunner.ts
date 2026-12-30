@@ -145,6 +145,20 @@ export class VitestModuleRunner extends viteModuleRunner.ModuleRunner implements
     return module
   }
 
+  /**
+   * @internal
+   */
+  public getPendingModules(ids: Iterable<string>): string[] {
+    const pending = new Set<string>((this as any).concurrentModuleNodePromises.keys())
+    for (const id of ids) {
+      const module = this.evaluatedModules.getModuleById(id)
+      if (module?.promise && !module.evaluated) {
+        pending.add(id)
+      }
+    }
+    return Array.from(pending)
+  }
+
   private _cachedRequest(
     url: string,
     module: EvaluatedModuleNode,

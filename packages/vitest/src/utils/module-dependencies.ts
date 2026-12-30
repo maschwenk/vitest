@@ -40,6 +40,22 @@ export function collectDependencies(
   return Array.from(visited)
 }
 
+/**
+ * Tests that end before their imports are loaded have incomplete dependencies.
+ */
+export function createPendingImportsError(
+  root: string,
+  filepath: string,
+  pending: string[],
+): Error {
+  const format = (id: string) => (id.startsWith(`${root}/`) ? id.slice(root.length) : id)
+  return new Error(
+    `Cannot record the dependencies of "${format(filepath)}" because its tests finished while these modules were still loading:\n` +
+      `${Array.from(new Set(pending.map(format)), (id) => `- ${id}`).join('\n')}\n` +
+      `Await every import before the test ends, or disable \`experimental.recordDependencies\`.`,
+  )
+}
+
 export function getEvaluatedImports(evaluatedModules: EvaluatedModules): ImportsLookup {
   return (id) => evaluatedModules.getModuleById(id)?.imports
 }
