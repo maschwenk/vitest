@@ -11,6 +11,7 @@ import {
   collectDependencies,
   createPendingImportsError,
   getEvaluatedImports,
+  getPendingImports,
   nativeImports,
 } from '../utils/module-dependencies'
 import { detectAsyncLeaks } from './detect-async-leaks'
@@ -86,7 +87,7 @@ export async function run(
           )
 
           if (config.experimental.recordDependencies) {
-            const pending = dependencies && moduleRunner.getPendingModules?.(dependencies)
+            const pending = dependencies && getPendingImports(workerState, dependencies)
             if (pending?.length) {
               // the rest of these imports would be recorded for the next file
               dependencies = workerState.dependencies = undefined
